@@ -3,3 +3,5 @@ uvicorn
 gitpython
 sentence-transformers
 requests
+numpy
+anthropic

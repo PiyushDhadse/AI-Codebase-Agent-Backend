@@ -1,19 +1,27 @@
-from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 import os
-from git import Repo
-from sentence_transformers import SentenceTransformer
-import numpy as np
-import requests
+from fastapi import FastAPI, BackgroundTasks, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from models.schemas import RepoRequest, SearchRequest, ChatRequest
+from services.vector_service import VectorStore
+from services.ingestion_service import IngestionService
+from services.llm_service import LLMService
 
-# ✅ Load model (one-time download ~80MB)
-model = SentenceTransformer("all-MiniLM-L6-v2")
+# --- Configuration ---
+DATABASE_NAME = "vector_store.db"
+EMBEDDING_MODEL = "all-MiniLM-L6-v2"
+OLLAMA_URL = "http://localhost:11434/api/generate"
 
-# ✅ FIRST define app
-app = FastAPI()
+# --- Initialization ---
+app = FastAPI(
+    title="AI Codebase Agent API", 
+    version="2.5.0",
+    docs_url="/api/docs"
+)
 
-# ✅ THEN middleware
+vstore = VectorStore(DATABASE_NAME)
+ingestion_service = IngestionService(EMBEDDING_MODEL, vstore)
+llm_service = LLMService(OLLAMA_URL)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -22,182 +30,70 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ✅ Global vector store for embeddings
-vector_store = []
-
-# ✅ THEN routes
+# --- Routes ---
 
 @app.get("/")
-async def root():
-    return {"message": "Backend is working 🚀"}
+async def root() -> dict:
+    return {"status": "online", "engine": "FastAPI v2.5 Modular-Core"}
 
-@app.get("/api/test")
-async def test():
-    return {"status": "ok", "data": "Hello from FastAPI"}
-
-
-# ✅ THEN models
-class RepoRequest(BaseModel):
-    repo_url: str
-
-
-# ✅ THEN ingestion API
 @app.post("/api/ingest")
-async def ingest_repo(data: RepoRequest):
-    global vector_store
-    
-    repo_url = data.repo_url
-
-    repo_name = repo_url.split("/")[-1]
-    clone_path = f"repos/{repo_name}"
-
-    if not os.path.exists(clone_path):
-        Repo.clone_from(repo_url, clone_path)
-
-    embedding_data = []
-
-    for root, dirs, filenames in os.walk(clone_path):
-        for file in filenames:
-            if file.endswith((".py", ".js", ".ts")):
-                full_path = os.path.join(root, file)
-
-                try:
-                    with open(full_path, "r", encoding="utf-8") as f:
-                        content = f.read()
-
-                    snippet = content[:1000]
-
-                    # 🔥 NEW: generate embedding
-                    vector = model.encode(snippet).tolist()
-
-                    embedding_data.append({
-                        "path": full_path,
-                        "content": snippet,
-                        "embedding": vector  # show only first 5 numbers
-                    })
-
-                except Exception:
-                    continue
-
-    # ✅ Save embeddings globally
-    vector_store = embedding_data
-
-    return {
-        "repo": repo_name,
-        "total_files": len(embedding_data),
-        "files": embedding_data[:2]  # show first 2 files as preview
-    }
-
-
-# ✅ Search API
-class SearchRequest(BaseModel):
-    query: str
-
+async def ingest_repo(data: RepoRequest, background_tasks: BackgroundTasks) -> dict:
+    background_tasks.add_task(ingestion_service.process_repo, data.repo_url)
+    return {"message": "Ingestion initiated", "repo": data.repo_url}
 
 @app.post("/api/search")
-async def search_code(data: SearchRequest):
-    query = data.query
-
-    # convert query → embedding
-    query_vector = model.encode(query)
-
-    results = []
-
-    for item in vector_store:
-        code_vector = np.array(item["embedding"])
-
-        # cosine similarity
-        similarity = np.dot(query_vector, code_vector) / (
-            np.linalg.norm(query_vector) * np.linalg.norm(code_vector)
-        )
-
-        results.append({
-            "path": item["path"],
-            "content": item["content"],
-            "score": float(similarity)
-        })
-
-    # sort by best match
-    results = sorted(results, key=lambda x: x["score"], reverse=True)
-
-    return {
-        "query": query,
-        "results": results[:3]
-    }
-
-
-# ✅ Chat API with RAG
-class ChatRequest(BaseModel):
-    query: str
-
+async def search_code(data: SearchRequest) -> dict:
+    query_vector = ingestion_service.model.encode(data.query)
+    results = vstore.search(query_vector)
+    return {"query": data.query, "results": results}
 
 @app.post("/api/chat")
-async def chat_with_repo(data: ChatRequest):
-    query = data.query
+async def chat_with_repo(data: ChatRequest) -> dict:
+    # 1. Retrieval
+    query_vector = ingestion_service.model.encode(data.query)
+    relevant_chunks = vstore.search(query_vector, top_k=5)
+    
+    context = "\n\n".join([f"FILE: {r['path']}\n{r['content']}" for r in relevant_chunks])
+    
+    # 2. Advanced Analysis (Logic moved to LLMService)
+    answer = llm_service.generate_response(data.query, context)
+    
+    return {"answer": answer, "sources": [r["path"] for r in relevant_chunks]}
 
-    # 🔍 STEP 1: find relevant code (reuse your search logic)
-    query_vector = model.encode(query)
+@app.get("/api/tree")
+async def get_repo_tree(repo_url: str) -> dict:
+    repo_name = repo_url.split("/")[-1].replace(".git", "")
+    clone_path = os.path.join("repos", repo_name)
+    
+    if not repo_url or not os.path.exists(clone_path):
+        return {"tree": []}
+    
+    def build_tree(dir_path):
+        tree = []
+        try:
+            items = os.listdir(dir_path)
+        except Exception:
+            return []
+            
+        for item in items:
+            if item.startswith('.') or item == "__pycache__": 
+                continue
+            
+            full_path = os.path.join(dir_path, item)
+            if os.path.isdir(full_path):
+                tree.append({
+                    "name": item,
+                    "type": "folder",
+                    "children": build_tree(full_path)
+                })
+            else:
+                tree.append({
+                    "name": item,
+                    "type": "file"
+                })
+        
+        # Sort folders first, then files
+        tree.sort(key=lambda x: (x["type"] == "file", x["name"].lower()))
+        return tree
 
-    results = []
-
-    for item in vector_store:
-        code_vector = np.array(item["embedding"])
-
-        similarity = np.dot(query_vector, code_vector) / (
-            np.linalg.norm(query_vector) * np.linalg.norm(code_vector)
-        )
-
-        # ✅ IMPORTANT: include path in results
-        results.append({
-            "path": item["path"],   # ✅ important
-            "content": item["content"],
-            "score": similarity
-        })
-
-    results = sorted(results, key=lambda x: x["score"], reverse=True)
-
-    # 🔥 take top 2 code chunks with updated context building
-    top_results = results[:2]
-
-    context = "\n\n".join([
-        f"FILE: {r['path']}\n{r['content']}"
-        for r in top_results
-    ])
-
-    # 🧠 STEP 2: send to LLM with context
-    prompt = f"""
-You are a strict codebase assistant.
-
-ONLY use the code below.
-
-DO NOT make up file paths.
-DO NOT invent anything.
-
-If answer exists:
-- show FILE path exactly as given
-- show exact code snippet
-
-If not found:
-- say "Not found in code"
-
-Code:
-{context}
-
-Question:
-{query}
-"""
-
-    response = requests.post(
-        "http://localhost:11434/api/generate",
-        json={
-            "model": "phi3",
-            "prompt": prompt,
-            "stream": False
-        }
-    )
-
-    result = response.json()
-
-    return {
-        "answer": result["response"]
-    }
+    return {"tree": build_tree(clone_path)}
